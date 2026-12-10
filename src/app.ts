@@ -17,6 +17,7 @@ export function createApp() {
     res.json({
       status: "ok",
       service: "solrotate",
+      version: "1.2.0",
       coingeckoTier:
         process.env.COINGECKO_API_KEY || process.env.CG_API_KEY
           ? "analyst-pro"
@@ -40,6 +41,24 @@ export function createApp() {
       const data = await getSectorRotation(false);
       res.setHeader("Content-Type", "text/markdown; charset=utf-8");
       res.send(data.markdownBrief);
+    } catch (err: any) {
+      res.status(500).send(`Error: ${err?.message || "Failed"}`);
+    }
+  });
+
+  app.get("/api/rotation.csv", async (_req, res) => {
+    try {
+      const data = await getSectorRotation(false);
+      const header = "Sector,Signal,Score,Pools,Volume24hUSD,LiquidityUSD,AvgVelocity,WeightedChange1hPct,BuyPressurePct,TopLeader\n";
+      const rows = data.sectors
+        .map(
+          (s) =>
+            `"${s.sector}","${s.rotationSignal}",${s.rotationScore},${s.poolCount},${s.totalVolume24h},${s.totalLiquidityUsd},${s.avgVelocity},${s.weightedChange1h},${s.buyPressurePct},"${s.topLeader}"`
+        )
+        .join("\n");
+      res.setHeader("Content-Type", "text/csv; charset=utf-8");
+      res.setHeader("Content-Disposition", 'attachment; filename="SolRotate-Sector-Rotation.csv"');
+      res.send(header + rows + "\n");
     } catch (err: any) {
       res.status(500).send(`Error: ${err?.message || "Failed"}`);
     }

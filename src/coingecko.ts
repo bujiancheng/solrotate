@@ -20,7 +20,7 @@ export interface PoolSnapshot {
   change24h: number;
   volume24h: number;
   liquidityUsd: number;
-  velocity: number; // volume24h / liquidityUsd
+  velocity: number;
   buys1h: number;
   sells1h: number;
   buyPressurePct: number;
@@ -36,7 +36,7 @@ export interface SectorRotationRow {
   weightedChange24h: number;
   buyPressurePct: number;
   rotationSignal: "ROTATING IN" | "ACCUMULATING" | "NEUTRAL" | "ROTATING OUT";
-  rotationScore: number; // 0-100
+  rotationScore: number;
   topLeader: string;
   topLeaderChange24h: number;
 }
@@ -57,7 +57,7 @@ function getApiKey(): string | undefined {
   return process.env.COINGECKO_API_KEY || process.env.CG_API_KEY;
 }
 
-async function cgFetch(path: string): Promise<any> {
+async function cgFetch(path: string): Promise<{ data: any; tier: "analyst-pro" | "public-fallback" }> {
   const apiKey = getApiKey();
   if (apiKey) {
     const res = await fetch(`${PRO_BASE}${path}`, {
@@ -66,10 +66,9 @@ async function cgFetch(path: string): Promise<any> {
         Accept: "application/json",
       },
     });
-    if (res.ok) return { data: await res.json(), tier: "analyst-pro" as const };
+    if (res.ok) return { data: await res.json(), tier: "analyst-pro" };
   }
 
-  // Fallback to public GeckoTerminal endpoint
   const gtPath = path.replace(/^\/onchain/, "");
   const res = await fetch(`${PUBLIC_BASE}${gtPath}`, {
     headers: { Accept: "application/json" },
@@ -77,40 +76,50 @@ async function cgFetch(path: string): Promise<any> {
   if (!res.ok) {
     throw new Error(`CoinGecko fetch failed (${res.status}) for ${path}`);
   }
-  return { data: await res.json(), tier: "public-fallback" as const };
+  return { data: await res.json(), tier: "public-fallback" };
 }
 
-function classifySector(symbol: string, name: string): SectorName {
-  const text = `${symbol} ${name}`.toLowerCase();
+// Classify strictly by base token symbol (never match quote token like "/ SOL" or "/ USDC")
+function classifySector(baseSymbol: string): SectorName {
+  const s = baseSymbol.trim().toLowerCase().replace(/[^a-z0-9]/g, "");
 
   if (
-    /\b(ai|ai16z|goat|fart|zerebro|griffain|arc|swarms|act|virtual|agent|gpt|llm|neural|bot|sentient|eliza|pippin|alch)\b/.test(
-      text
-    )
+    /^(ai|ai16z|goat|fartcoin|zerebro|griffain|arc|swarms|act|virtual|agent|gpt|llm|neural|pippin|alch|eliza|ava|buzz|jailstool|vvaifu|send)$/.test(
+      s
+    ) ||
+    s.includes("agent") ||
+    s.includes("gpt") ||
+    s.endsWith("ai")
   ) {
     return "AI & Agents";
   }
+
   if (
-    /\b(jup|ray|orca|drift|kamino|kmno|mnde|meteora|jto|jito|pyth|parcl|marginfi|solend|saros|step|samo|defi|swap|perp|yield)\b/.test(
-      text
+    /^(jup|ray|orca|drift|kmno|kamino|mnde|meteora|jto|jito|pyth|prcl|parcl|saros|step|samo|zeus|dbr|cloud|sbr|tulip|hxro|dfdv|pump)$/.test(
+      s
     )
   ) {
     return "DeFi & DEX";
   }
+
   if (
-    /\b(hnt|helium|rndr|render|io|grass|nos|nosana|hivemapper|honey|mobile|iot|shdw|shadow|depin|gpu|compute|node|mesh)\b/.test(
-      text
+    /^(hnt|helium|rndr|render|io|grass|nos|nosana|honey|mobile|iot|shdw|shadow|w|wormhole|tars|up|node|mesh|gpu)$/.test(
+      s
     )
   ) {
     return "DePIN & Infra";
   }
+
   if (
-    /\b(msol|jitosol|bsol|inf|usdc|usdt|usds|pyusd|wsol|sol|wbtc|cbbtc|eth|weth|stsol|lst)\b/.test(
-      text
-    )
+    /^(sol|wsol|msol|jitosol|bsol|inf|usdc|usdt|usds|pyusd|wbtc|cbbtc|zbtc|eth|weth|stsol|jlpsol|jlp|usdg|eurc|tbtc)$/.test(
+      s
+    ) ||
+    s.endsWith("sol") ||
+    s.endsWith("usd")
   ) {
     return "LST & Core";
   }
+
   return "Meme & Culture";
 }
 
@@ -127,19 +136,24 @@ export async function getSectorRotation(force = false): Promise<RotationResponse
     return cachedResult.payload;
   }
 
-  const [trendingRes, topRes] = await Promise.all([
+  const [trendingRes, topPage1, topPage2] = await Promise.all([
     cgFetch("/onchain/networks/solana/trending_pools?page=1"),
     cgFetch("/onchain/networks/solana/pools?page=1&sort=h24_volume_usd_desc"),
+    cgFetch("/onchain/networks/solana/pools?page=2&sort=h24_volume_usd_desc").catch(() => ({
+      data: { data: [] },
+      tier: "public-fallback" as const,
+    })),
   ]);
 
   const tier =
-    trendingRes.tier === "analyst-pro" || topRes.tier === "analyst-pro"
+    trendingRes.tier === "analyst-pro" || topPage1.tier === "analyst-pro"
       ? "analyst-pro"
       : "public-fallback";
 
   const rawPools: any[] = [
     ...(trendingRes.data?.data ?? []),
-    ...(topRes.data?.data ?? []),
+    ...(topPage1.data?.data ?? []),
+    ...(topPage2.data?.data ?? []),
   ];
 
   const seen = new Set<string>();
@@ -160,7 +174,6 @@ export async function getSectorRotation(force = false): Promise<RotationResponse
     const change1h = parseNum(attr.price_change_percentage?.h1);
     const change24h = parseNum(attr.price_change_percentage?.h24);
 
-    // Filter out dead/dust pools
     if (liquidityUsd < 10_000 || volume24h < 5_000 || priceUsd <= 0) continue;
 
     const buys1h = parseNum(attr.transactions?.h1?.buys);
@@ -171,7 +184,7 @@ export async function getSectorRotation(force = false): Promise<RotationResponse
     const baseTokenId: string = item?.relationships?.base_token?.data?.id || "";
     const tokenMint = baseTokenId.replace(/^solana_/, "") || poolAddress;
     const dexId: string = item?.relationships?.dex?.data?.id || "solana-dex";
-    const sector = classifySector(tokenSymbol, rawName);
+    const sector = classifySector(tokenSymbol);
 
     pools.push({
       poolAddress,
@@ -238,7 +251,6 @@ export async function getSectorRotation(force = false): Promise<RotationResponse
           ? (totalBuys / (totalBuys + totalSells)) * 100
           : 50;
 
-      // Rotation score (0-100): combines velocity, 1h/24h momentum, and buy pressure
       const rawScore =
         50 +
         Math.max(-20, Math.min(20, weightedChange1h * 2.5)) +
@@ -280,7 +292,7 @@ export async function getSectorRotation(force = false): Promise<RotationResponse
 
   const topMovers = [...pools]
     .sort((a, b) => b.velocity - a.velocity)
-    .slice(0, 12);
+    .slice(0, 30);
 
   const updatedAt = new Date().toISOString();
   const fmtUsd = (n: number) =>
@@ -292,7 +304,7 @@ export async function getSectorRotation(force = false): Promise<RotationResponse
 
   const markdownBrief = [
     `# Solana Long-Tail Sector Rotation Brief`,
-    `_Generated live via SolRotate × CoinGecko Analyst API (${updatedAt.slice(0, 16).replace("T", " ")} UTC)_`,
+    `_Generated live via SolRotate v1.2 × CoinGecko Analyst API (${updatedAt.slice(0, 16).replace("T", " ")} UTC)_`,
     ``,
     `## Market Snapshot`,
     `- **Pools Analyzed:** ${pools.length} active Solana DEX pools`,
